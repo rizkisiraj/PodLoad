@@ -11,7 +11,18 @@ class ViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        // Do any additional setup after loading the view.
+        
+        Task {
+                do {
+                    let url = URL(string: "https://atp.fm/rss")!
+                    let episodes = try await RSSParser().parse(feedURL: url, podcastID: UUID())
+                    for ep in episodes.prefix(3) {
+                        print("🎧", ep.title, "—", ep.duration ?? 0, "sec")
+                    }
+                } catch {
+                    print("Parse failed:", error)
+                }
+            }
     }
 
 
