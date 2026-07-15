@@ -7,17 +7,6 @@
 
 import Foundation
 
-// MARK: - Episode model (assumed to exist elsewhere; sketched here for completeness)
-struct Episode {
-    let id: String          // guid
-    let podcastID: UUID
-    let title: String
-    let description: String
-    let audioURL: URL
-    let pubDate: Date?
-    let duration: TimeInterval?
-}
-
 // MARK: - RSSParser
 
 final class RSSParser: NSObject, XMLParserDelegate {
@@ -27,7 +16,9 @@ final class RSSParser: NSObject, XMLParserDelegate {
         case parserFailed(Error)
     }
 
-    // MARK: State (only touched on XMLParser's serial callback thread + before/after parse)
+    // Prevent reuse — one instance per parse call
+    private override init() { super.init() }
+
     private var continuation: CheckedContinuation<[Episode], Error>?
     private var podcastID: UUID = UUID()
     private var episodes: [Episode] = []
@@ -44,7 +35,6 @@ final class RSSParser: NSObject, XMLParserDelegate {
         var duration: TimeInterval?
 
         func build(podcastID: UUID) -> Episode? {
-            // audioURL is the only truly required field — title/guid we can fall back on
             guard let audioURL else { return nil }
             return Episode(
                 id: guid ?? audioURL.absoluteString,
@@ -53,6 +43,7 @@ final class RSSParser: NSObject, XMLParserDelegate {
                 description: description ?? "",
                 audioURL: audioURL,
                 pubDate: pubDate,
+                localFileURL: nil,
                 duration: duration
             )
         }
@@ -60,24 +51,23 @@ final class RSSParser: NSObject, XMLParserDelegate {
 
     // MARK: Public API
 
-    func parse(feedURL: URL, podcastID: UUID) async throws -> [Episode] {
+    static func parse(feedURL: URL, podcastID: UUID) async throws -> [Episode] {
+        let instance = RSSParser()
+        return try await instance._parse(feedURL: feedURL, podcastID: podcastID)
+    }
+
+    private func _parse(feedURL: URL, podcastID: UUID) async throws -> [Episode] {
         let (data, _) = try await URLSession.shared.data(from: feedURL)
 
-        // Reset state for this parse
         self.podcastID = podcastID
-        self.episodes = []
-        self.currentBuilder = nil
-        self.currentElement = ""
-        self.currentCharacters = ""
 
         let parser = XMLParser(data: data)
         parser.delegate = self
-        parser.shouldProcessNamespaces = false   // keep "itunes:duration" intact as elementName
+        parser.shouldProcessNamespaces = false
 
         return try await withCheckedThrowingContinuation { cont in
             self.continuation = cont
             if !parser.parse() {
-                // parser returned false but no delegate error fired
                 if let err = parser.parserError {
                     resume(throwing: ParseError.parserFailed(err))
                 } else {
@@ -94,6 +84,7 @@ final class RSSParser: NSObject, XMLParserDelegate {
         continuation?.resume(returning: value)
         continuation = nil
     }
+
     private func resume(throwing error: Error) {
         continuation?.resume(throwing: error)
         continuation = nil
@@ -113,7 +104,6 @@ final class RSSParser: NSObject, XMLParserDelegate {
         if elementName == "item" {
             currentBuilder = EpisodeBuilder()
         } else if elementName == "enclosure", currentBuilder != nil {
-            // <enclosure url="..." type="audio/mpeg" length="..."/>
             if let urlString = attributeDict["url"], let url = URL(string: urlString) {
                 currentBuilder?.audioURL = url
             }
@@ -125,7 +115,6 @@ final class RSSParser: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
-        // Many feeds wrap <description> in CDATA
         if let s = String(data: CDATABlock, encoding: .utf8) {
             currentCharacters += s
         }
@@ -138,7 +127,6 @@ final class RSSParser: NSObject, XMLParserDelegate {
 
         let text = currentCharacters.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Only map fields when we're inside an <item>
         if currentBuilder != nil {
             switch elementName {
             case "guid":
@@ -148,7 +136,7 @@ final class RSSParser: NSObject, XMLParserDelegate {
             case "description":
                 currentBuilder?.description = text
             case "pubDate":
-                currentBuilder?.pubDate = Self.rfc822Formatter.date(from: text)
+                currentBuilder?.pubDate = Self.parseDate(text)
             case "itunes:duration":
                 currentBuilder?.duration = Self.parseDuration(text)
             case "item":
@@ -170,7 +158,6 @@ final class RSSParser: NSObject, XMLParserDelegate {
 
     // MARK: Helpers
 
-    /// itunes:duration is either "HH:MM:SS", "MM:SS", or a plain seconds string.
     static func parseDuration(_ raw: String) -> TimeInterval? {
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
@@ -187,11 +174,25 @@ final class RSSParser: NSObject, XMLParserDelegate {
         return Double(trimmed)
     }
 
-    static let rfc822Formatter: DateFormatter = {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = TimeZone(secondsFromGMT: 0)
-        df.dateFormat = "EEE, dd MMM yyyy HH:mm:ss Z"
-        return df
+    // Handles both "EEE, dd MMM yyyy HH:mm:ss Z" and "dd MMM yyyy HH:mm:ss Z"
+    static func parseDate(_ raw: String) -> Date? {
+        for formatter in dateFormatters {
+            if let date = formatter.date(from: raw) { return date }
+        }
+        return nil
+    }
+
+    private static let dateFormatters: [DateFormatter] = {
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss Z",
+            "dd MMM yyyy HH:mm:ss Z"
+        ]
+        return formats.map { format in
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.timeZone = TimeZone(secondsFromGMT: 0)
+            df.dateFormat = format
+            return df
+        }
     }()
 }
